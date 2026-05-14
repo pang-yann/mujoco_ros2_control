@@ -537,7 +537,6 @@ def add_mujoco_inputs(dom, raw_inputs, scene_inputs):
 
     return dom
 
-
 def get_processed_mujoco_inputs(processed_inputs_element):
     """
     Returns the processed inputs as dictionaries from the specified processed_inputs_element.
@@ -553,6 +552,8 @@ def get_processed_mujoco_inputs(processed_inputs_element):
     if not processed_inputs_element:
         return decompose_dict, cameras_dict, modify_element_dict, lidar_dict
 
+    supported_tags = ("decompose_mesh", "camera", "lidar", "modify_element")
+
     for child in processed_inputs_element.childNodes:
         if child.nodeType != child.ELEMENT_NODE:
             continue
@@ -560,6 +561,11 @@ def get_processed_mujoco_inputs(processed_inputs_element):
         # Grab meshes to decompose
         if child.tagName == "decompose_mesh":
             name = child.getAttribute("mesh_name")
+            if name in decompose_dict:
+                raise ValueError(
+                    "Conflicting 'decompose_mesh' entries are not allowed in 'processed_inputs'; "
+                    f"duplicate mesh_name '{name}' found."
+                )
             threshold = "0.05"
             if not child.hasAttribute("threshold"):
                 print(f"defaulting threshold to 0.05 for decompose of {name}")
@@ -569,10 +575,15 @@ def get_processed_mujoco_inputs(processed_inputs_element):
             decompose_dict[name] = threshold
 
         # Grab cameras
-        if child.nodeType == child.ELEMENT_NODE and child.tagName == "camera":
+        elif child.tagName == "camera":
             camera_element = child
             site_name = camera_element.getAttribute("site")
             camera_name = camera_element.getAttribute("name")
+            if site_name in cameras_dict:
+                raise ValueError(
+                    "Conflicting 'camera' entries are not allowed in 'processed_inputs'; "
+                    f"duplicate site '{site_name}' found."
+                )
 
             # We don't need this in the MJCF
             camera_element.removeAttribute("site")
@@ -581,10 +592,15 @@ def get_processed_mujoco_inputs(processed_inputs_element):
             print(f"Will add camera ({camera_name}) for site ({site_name})")
 
         # Grab replicates
-        if child.nodeType == child.ELEMENT_NODE and child.tagName == "lidar":
+        elif child.tagName == "lidar":
             lidar_element = child
             site_name = lidar_element.getAttribute("ref_site")
             sensor_name = lidar_element.getAttribute("sensor_name")
+            if site_name in lidar_dict:
+                raise ValueError(
+                    "Conflicting 'lidar' entries are not allowed in 'processed_inputs'; "
+                    f"duplicate ref_site '{site_name}' found."
+                )
             min_angle = float(lidar_element.getAttribute("min_angle"))
             max_angle = float(lidar_element.getAttribute("max_angle"))
             angle_increment = float(lidar_element.getAttribute("angle_increment"))
@@ -615,7 +631,7 @@ def get_processed_mujoco_inputs(processed_inputs_element):
             print(f"Will add replicate tag at site ({site_name})")
 
         # Grab modify element information
-        if child.nodeType == child.ELEMENT_NODE and child.tagName == "modify_element":
+        elif child.tagName == "modify_element":
             modify_element_element = child
 
             # get the attributes from the modify_element_tag
@@ -627,6 +643,11 @@ def get_processed_mujoco_inputs(processed_inputs_element):
             # remove the name and type entries because those will be used as the key in the returned dict
             element_name = attr_dict["name"]
             element_type = attr_dict["type"]
+            if (element_type, element_name) in modify_element_dict:
+                raise ValueError(
+                    "Conflicting 'modify_element' entries are not allowed in 'processed_inputs'; "
+                    f"duplicate type/name '{element_type}:{element_name}' found."
+                )
             del attr_dict["name"]
             del attr_dict["type"]
             modify_element_dict[(element_type, element_name)] = attr_dict
@@ -634,9 +655,37 @@ def get_processed_mujoco_inputs(processed_inputs_element):
             print(f"Will add the following attributes to {element_type} '{element_name}':")
             for key, value in attr_dict.items():
                 print(f"  {key}: {value}")
+        else:
+            raise ValueError(
+                f"Unsupported processed input tag '{child.tagName}' in 'processed_inputs'. "
+                f"Supported tags: {', '.join(supported_tags)}."
+            )
 
     return decompose_dict, cameras_dict, modify_element_dict, lidar_dict
 
+def parse_mujoco_inputs_children(mujoco_inputs_node):
+    raw_inputs = None
+    processed_inputs = None
+
+    for child in mujoco_inputs_node.childNodes:
+        if child.nodeType != child.ELEMENT_NODE:
+            continue
+        if child.tagName == "raw_inputs":
+            if raw_inputs is not None:
+                raise ValueError(
+                    "Duplicate 'raw_inputs' blocks are not allowed inside 'mujoco_inputs'; "
+                    "keep a single 'raw_inputs' block."
+                )
+            raw_inputs = child
+        elif child.tagName == "processed_inputs":
+            if processed_inputs is not None:
+                raise ValueError(
+                    "Duplicate 'processed_inputs' blocks are not allowed inside 'mujoco_inputs'; "
+                    "keep a single 'processed_inputs' block."
+                )
+            processed_inputs = child
+
+    return raw_inputs, processed_inputs
 
 def parse_inputs_xml(filename=None):
     """
@@ -692,49 +741,27 @@ def parse_inputs_xml(filename=None):
     dom = minidom.parse(filename)
     root = dom.documentElement
 
-    raw_inputs = None
-    processed_inputs = None
-
     if root.tagName == "mujoco_inputs":
         # The file itself is a standalone xml
-        for child in root.childNodes:
-            if child.nodeType != child.ELEMENT_NODE:
-                continue
-            if child.tagName == "raw_inputs":
-                if raw_inputs is not None:
-                    raise ValueError("Multiple 'raw_inputs' tags found in 'mujoco_inputs'")
-                raw_inputs = child
-            elif child.tagName == "processed_inputs":
-                if processed_inputs is not None:
-                    raise ValueError("Multiple 'processed_inputs' tags found in 'mujoco_inputs'")
-                processed_inputs = child
+        raw_inputs, processed_inputs = parse_mujoco_inputs_children(root)
 
     elif root.tagName == "robot":
         # The file is a URDF
-        mujoco_inputs_node = None
+        mujoco_inputs_nodes = [
+            child for child in root.childNodes if child.nodeType == child.ELEMENT_NODE and child.tagName == "mujoco_inputs"
+        ]
 
-        # find <mujoco_inputs>
-        for child in root.childNodes:
-            if child.nodeType == child.ELEMENT_NODE and child.tagName == "mujoco_inputs":
-                mujoco_inputs_node = child
-                break
+        if len(mujoco_inputs_nodes) > 1:
+            raise ValueError(
+                "Multiple top-level 'mujoco_inputs' blocks are not allowed in the current converter contract; "
+                "keep a single top-level 'mujoco_inputs' block."
+            )
 
-        if mujoco_inputs_node is None:
+        if not mujoco_inputs_nodes:
             # URDF without mujoco_inputs is allowed
             return None, None
 
-        # parse children of <mujoco_inputs>
-        for child in mujoco_inputs_node.childNodes:
-            if child.nodeType != child.ELEMENT_NODE:
-                continue
-            if child.tagName == "raw_inputs":
-                if raw_inputs is not None:
-                    raise ValueError("Multiple 'raw_inputs' tags found in 'mujoco_inputs'")
-                raw_inputs = child
-            elif child.tagName == "processed_inputs":
-                if processed_inputs is not None:
-                    raise ValueError("Multiple 'processed_inputs' tags found in 'mujoco_inputs'")
-                processed_inputs = child
+        raw_inputs, processed_inputs = parse_mujoco_inputs_children(mujoco_inputs_nodes[0])
     else:
         raise ValueError(
             f"Root tag in file must be either 'mujoco_inputs' (standalone XML) or 'robot' (URDF), not '{root.tagName}'"

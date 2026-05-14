@@ -155,6 +155,11 @@ Top-level container
 Use a ``<mujoco_inputs>`` element inside your xacro/URDF. The converter looks for this element
 and copies or processes its children into the MJCF.
 
+The current converter contract accepts at most one top-level ``mujoco_inputs`` block per input
+file. Multiple sibling ``mujoco_inputs`` blocks are treated as invalid instead of being merged or
+selected by order. Future support for composing multiple blocks is deferred until the precedence and
+merge rules are defined explicitly.
+
 Main sub-elements
 ^^^^^^^^^^^^^^^^^
 
@@ -171,6 +176,8 @@ Main sub-elements
    Convenience tags that the converter understands and processes into valid MJCF entries.
    Use these when the converter must transform or generate MJCF elements (for example,
    cameras, lidar rangefinders, mesh decomposition hints, or targeted modifications).
+   The current converter recognizes only the documented tags below. Unsupported tags and repeated
+   entries that reuse the same current lookup key are rejected before MJCF generation.
    Common processed tags (supported by the demo converter):
 
    - ``decompose_mesh`` (attributes: ``mesh_name``, ``threshold``) — requests mesh decomposition
@@ -198,6 +205,8 @@ Main sub-elements
    parameters. If present the converter will merge/insert it into the MJCF scene (camera lighting,
    ground textures, skybox definitions, etc.). A ``scene.xml`` can also be passed to the script using
    the ``--scene`` argument to generate the model including the scene configuration.
+   Keep scene-level content in this block; it is separate from ``raw_inputs`` and ``processed_inputs``
+   and is copied into the generated scene XML or merged into the final MJCF scene.
 
    Gravity can also be changed in the MuJoCo ``scene``. For example:
 
@@ -242,6 +251,12 @@ Practical tips and conventions
 - Keep ``raw_inputs`` minimal and prefer ``processed_inputs`` for things that need conversion or
   generation (meshes, cameras, rangefinders) — processed inputs document intent and are easier to
   maintain than dropping raw MJCF fragments into the URDF.
+- The current conversion path is visual-authoritative for meshes. The script removes URDF
+  ``collision`` geometry before mesh extraction, then derives MJCF mesh handling from the visual
+  geometry plus any ``processed_inputs`` directives such as ``decompose_mesh``.
+- Treat the current collision handling as an implementation constraint, not the long-term design.
+  Separate visual and collision mesh pipelines may be added later, but that behavior is not part of
+  the current authoring contract.
 - When matching sensors: make sure MJCF sensor names and URDF ``sensor`` names align — this is
   how runtime mapping and topics are resolved.
 

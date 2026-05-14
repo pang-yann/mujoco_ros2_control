@@ -532,6 +532,21 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
         decompose_dict, cameras_dict, modify_element_dict, lidar_dict = get_processed_mujoco_inputs(processed_element)
         self.assertEqual(decompose_dict["test_mesh"], "0.05")
 
+    def test_get_processed_mujoco_inputs_duplicate_decompose_mesh_rejected(self):
+        xml_string = """<?xml version="1.0"?>
+<processed_inputs>
+  <decompose_mesh mesh_name="test_mesh" threshold="0.03"/>
+  <decompose_mesh mesh_name="test_mesh" threshold="0.05"/>
+</processed_inputs>"""
+        dom = minidom.parseString(xml_string)
+        processed_element = dom.getElementsByTagName("processed_inputs")[0]
+
+        with self.assertRaises(ValueError) as context:
+            get_processed_mujoco_inputs(processed_element)
+        assert "decompose_mesh" in str(context.exception)
+        assert "mesh_name" in str(context.exception)
+        assert "test_mesh" in str(context.exception)
+
     def test_get_processed_mujoco_inputs_camera(self):
         xml_string = """<?xml version="1.0"?>
 <processed_inputs>
@@ -543,6 +558,21 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
         decompose_dict, cameras_dict, modify_element_dict, lidar_dict = get_processed_mujoco_inputs(processed_element)
         assert "camera_site" in cameras_dict
         self.assertEqual(cameras_dict["camera_site"].getAttribute("name"), "test_camera")
+
+    def test_get_processed_mujoco_inputs_conflicting_camera_site_rejected(self):
+        xml_string = """<?xml version="1.0"?>
+<processed_inputs>
+  <camera site="camera_site" name="front_camera" fovy="58"/>
+  <camera site="camera_site" name="rear_camera" fovy="90"/>
+</processed_inputs>"""
+        dom = minidom.parseString(xml_string)
+        processed_element = dom.getElementsByTagName("processed_inputs")[0]
+
+        with self.assertRaises(ValueError) as context:
+            get_processed_mujoco_inputs(processed_element)
+        assert "camera" in str(context.exception)
+        assert "site" in str(context.exception)
+        assert "camera_site" in str(context.exception)
 
     def test_get_processed_mujoco_inputs_lidar(self):
         xml_string = """<?xml version="1.0"?>
@@ -591,6 +621,19 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             get_processed_mujoco_inputs(processed_element)
         assert "'name' and 'type'" in str(context.exception)
+
+    def test_get_processed_mujoco_inputs_unsupported_tag_rejected(self):
+        xml_string = """<?xml version="1.0"?>
+<processed_inputs>
+  <unsupported_tag value="42"/>
+</processed_inputs>"""
+        dom = minidom.parseString(xml_string)
+        processed_element = dom.getElementsByTagName("processed_inputs")[0]
+
+        with self.assertRaises(ValueError) as context:
+            get_processed_mujoco_inputs(processed_element)
+        assert "unsupported_tag" in str(context.exception)
+        assert "Supported tags" in str(context.exception)
 
     def test_get_processed_mujoco_inputs_multiple_elements(self):
         xml_string = """<?xml version="1.0"?>
@@ -1501,6 +1544,34 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
         finally:
             os.unlink(urdf_path)
 
+    def test_parse_inputs_xml_multiple_top_level_mujoco_inputs_in_urdf(self):
+        urdf_with_duplicate = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <processed_inputs>
+      <camera site="cam_site" name="cam1" fovy="58"/>
+    </processed_inputs>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <processed_inputs>
+      <camera site="cam_site" name="cam2" fovy="90"/>
+    </processed_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_duplicate)
+            urdf_path = f.name
+
+        try:
+            with self.assertRaises(ValueError) as context:
+                parse_inputs_xml(urdf_path)
+            assert "top-level" in str(context.exception)
+            assert "mujoco_inputs" in str(context.exception)
+            assert "keep a single" in str(context.exception)
+        finally:
+            os.unlink(urdf_path)
+
     def test_parse_inputs_xml_invalid_root(self):
         invalid_xml = """<?xml version="1.0"?>
 <invalid_root>
@@ -1535,6 +1606,7 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
             with self.assertRaises(ValueError) as context:
                 parse_inputs_xml(inputs_path)
             assert "raw_inputs" in str(context.exception)
+            assert "keep a single" in str(context.exception)
         finally:
             os.unlink(inputs_path)
 
@@ -1556,6 +1628,7 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
             with self.assertRaises(ValueError) as context:
                 parse_inputs_xml(inputs_path)
             assert "processed_inputs" in str(context.exception)
+            assert "keep a single" in str(context.exception)
         finally:
             os.unlink(inputs_path)
 
@@ -1580,6 +1653,7 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
             with self.assertRaises(ValueError) as context:
                 parse_inputs_xml(urdf_path)
             assert "raw_inputs" in str(context.exception)
+            assert "keep a single" in str(context.exception)
         finally:
             os.unlink(urdf_path)
 
@@ -1604,6 +1678,55 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
             with self.assertRaises(ValueError) as context:
                 parse_inputs_xml(urdf_path)
             assert "processed_inputs" in str(context.exception)
+            assert "keep a single" in str(context.exception)
+        finally:
+            os.unlink(urdf_path)
+
+    def test_visual_mesh_pipeline_preserves_current_valid_converter_semantics(self):
+        urdf_with_inputs = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link">
+    <visual>
+      <geometry>
+        <mesh filename="package://test_package/meshes/visual_mesh.dae"/>
+      </geometry>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://test_package/meshes/collision_mesh.stl"/>
+      </geometry>
+    </collision>
+  </link>
+  <mujoco_inputs>
+    <processed_inputs>
+      <decompose_mesh mesh_name="visual_mesh" threshold="0.02"/>
+    </processed_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_inputs)
+            urdf_path = f.name
+
+        try:
+            raw_inputs, processed_inputs = parse_inputs_xml(urdf_path)
+            self.assertIsNone(raw_inputs)
+
+            decompose_dict, cameras_dict, modify_element_dict, lidar_dict = get_processed_mujoco_inputs(processed_inputs)
+            self.assertEqual(decompose_dict, {"visual_mesh": "0.02"})
+            self.assertEqual(cameras_dict, {})
+            self.assertEqual(modify_element_dict, {})
+            self.assertEqual(lidar_dict, {})
+
+            updated_urdf = remove_tag(urdf_with_inputs, "collision")
+            mesh_info_dict, extracted_xml = extract_mesh_info(updated_urdf, None, decompose_dict)
+
+            self.assertIn("visual_mesh", mesh_info_dict)
+            self.assertEqual(
+                mesh_info_dict["visual_mesh"]["filename"],
+                "package://test_package/meshes/visual_mesh.dae",
+            )
+            self.assertNotIn("collision_mesh.stl", extracted_xml)
+            self.assertIn("visual_mesh.dae", extracted_xml)
         finally:
             os.unlink(urdf_path)
 
