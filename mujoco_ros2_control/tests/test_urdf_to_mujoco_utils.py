@@ -1545,7 +1545,49 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
             os.unlink(urdf_path)
 
     def test_parse_inputs_xml_multiple_top_level_mujoco_inputs_in_urdf(self):
-        urdf_with_duplicate = """<?xml version="1.0"?>
+        urdf_with_inputs = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <raw_inputs>
+      <actuator>
+        <motor name="joint1_motor" joint="joint1"/>
+      </actuator>
+    </raw_inputs>
+    <processed_inputs>
+      <camera site="cam_site_1" name="cam1" fovy="58"/>
+    </processed_inputs>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <raw_inputs>
+      <sensor>
+        <force name="force1" site="force_site"/>
+      </sensor>
+    </raw_inputs>
+    <processed_inputs>
+      <decompose_mesh mesh_name="test_mesh"/>
+    </processed_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_inputs)
+            urdf_path = f.name
+
+        try:
+            raw_inputs, processed_inputs = parse_inputs_xml(urdf_path)
+            self.assertEqual(raw_inputs.tagName, "raw_inputs")
+            self.assertEqual(processed_inputs.tagName, "processed_inputs")
+            self.assertEqual(len(raw_inputs.getElementsByTagName("actuator")), 1)
+            self.assertEqual(len(raw_inputs.getElementsByTagName("sensor")), 1)
+            self.assertEqual(
+                get_child_elements(processed_inputs),
+                ["camera", "decompose_mesh"],
+            )
+        finally:
+            os.unlink(urdf_path)
+
+    def test_parse_inputs_xml_conflicting_processed_inputs_after_composition(self):
+        urdf_with_inputs = """<?xml version="1.0"?>
 <robot name="test_robot">
   <link name="base_link"/>
   <mujoco_inputs>
@@ -1560,15 +1602,178 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
   </mujoco_inputs>
 </robot>"""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
-            f.write(urdf_with_duplicate)
+            f.write(urdf_with_inputs)
+            urdf_path = f.name
+
+        try:
+            raw_inputs, processed_inputs = parse_inputs_xml(urdf_path)
+            self.assertIsNone(raw_inputs)
+            with self.assertRaises(ValueError) as context:
+                get_processed_mujoco_inputs(processed_inputs)
+            assert "camera" in str(context.exception)
+            assert "cam_site" in str(context.exception)
+        finally:
+            os.unlink(urdf_path)
+
+    def test_parse_inputs_xml_composes_appendable_raw_sections(self):
+        urdf_with_inputs = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <raw_inputs>
+      <actuator>
+        <motor name="joint1_motor" joint="joint1"/>
+      </actuator>
+    </raw_inputs>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <raw_inputs>
+      <actuator>
+        <motor name="joint2_motor" joint="joint2"/>
+      </actuator>
+    </raw_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_inputs)
+            urdf_path = f.name
+
+        try:
+            raw_inputs, processed_inputs = parse_inputs_xml(urdf_path)
+            self.assertIsNone(processed_inputs)
+            actuators = raw_inputs.getElementsByTagName("actuator")
+            self.assertEqual(len(actuators), 1)
+            self.assertEqual(
+                [motor.getAttribute("name") for motor in actuators[0].getElementsByTagName("motor")],
+                ["joint1_motor", "joint2_motor"],
+            )
+        finally:
+            os.unlink(urdf_path)
+
+    def test_parse_inputs_xml_rejects_duplicate_appendable_raw_child_key(self):
+        urdf_with_inputs = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <raw_inputs>
+      <actuator>
+        <motor name="joint_motor" joint="joint1"/>
+      </actuator>
+    </raw_inputs>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <raw_inputs>
+      <actuator>
+        <motor name="joint_motor" joint="joint2"/>
+      </actuator>
+    </raw_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_inputs)
             urdf_path = f.name
 
         try:
             with self.assertRaises(ValueError) as context:
                 parse_inputs_xml(urdf_path)
-            assert "top-level" in str(context.exception)
-            assert "mujoco_inputs" in str(context.exception)
-            assert "keep a single" in str(context.exception)
+            assert "actuator" in str(context.exception)
+            assert "duplicate key" in str(context.exception)
+        finally:
+            os.unlink(urdf_path)
+
+    def test_parse_inputs_xml_rejects_conflicting_singleton_raw_sections(self):
+        urdf_with_inputs = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <raw_inputs>
+      <option integrator="implicitfast"/>
+    </raw_inputs>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <raw_inputs>
+      <option integrator="Euler"/>
+    </raw_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_inputs)
+            urdf_path = f.name
+
+        try:
+            with self.assertRaises(ValueError) as context:
+                parse_inputs_xml(urdf_path)
+            assert "option" in str(context.exception)
+            assert "global setting" in str(context.exception)
+        finally:
+            os.unlink(urdf_path)
+
+    def test_parse_inputs_xml_rejects_repeated_ambiguous_raw_sections(self):
+        cases = [
+            (
+                "default",
+                '<default class="a"><geom friction="1 0.1 0.1"/></default>',
+                '<default class="b"><geom friction="2 0.1 0.1"/></default>',
+            ),
+            (
+                "custom_unknown",
+                '<custom_unknown value="a"/>',
+                '<custom_unknown value="b"/>',
+            ),
+        ]
+
+        for section_name, first_section, second_section in cases:
+            with self.subTest(section=section_name):
+                urdf_with_inputs = f"""<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <raw_inputs>
+      {first_section}
+    </raw_inputs>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <raw_inputs>
+      {second_section}
+    </raw_inputs>
+  </mujoco_inputs>
+</robot>"""
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+                    f.write(urdf_with_inputs)
+                    urdf_path = f.name
+
+                try:
+                    with self.assertRaises(ValueError) as context:
+                        parse_inputs_xml(urdf_path)
+                    assert section_name in str(context.exception)
+                    assert "cannot be merged safely" in str(context.exception)
+                finally:
+                    os.unlink(urdf_path)
+
+    def test_parse_inputs_xml_rejects_singleton_split_across_scene_and_raw_inputs(self):
+        urdf_with_inputs = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <scene>
+      <option gravity="0 0 -9.81"/>
+    </scene>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <raw_inputs>
+      <option integrator="implicitfast"/>
+    </raw_inputs>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_inputs)
+            urdf_path = f.name
+
+        try:
+            with self.assertRaises(ValueError) as context:
+                parse_inputs_xml(urdf_path)
+            assert "Global singleton section 'option'" in str(context.exception)
+            assert "scene or raw_inputs" in str(context.exception)
         finally:
             os.unlink(urdf_path)
 
@@ -1783,6 +1988,35 @@ class TestUrdfToMjcfUtils(unittest.TestCase):
             self.assertEqual(result.getElementsByTagName("light")[0].getAttribute("name"), "test_light")
             self.assertEqual(result.getElementsByTagName("light")[0].getAttribute("diffuse"), "1 1 1")
             self.assertEqual(len(get_child_elements(result)), 1)  # scene should have one child light element
+        finally:
+            os.unlink(urdf_path)
+
+    def test_parse_scene_xml_composes_multiple_mujoco_inputs_blocks(self):
+        urdf_with_scene = """<?xml version="1.0"?>
+<robot name="test_robot">
+  <link name="base_link"/>
+  <mujoco_inputs>
+    <scene>
+      <light name="first_light" diffuse="1 1 1"/>
+    </scene>
+  </mujoco_inputs>
+  <mujoco_inputs>
+    <scene>
+      <camera name="scene_camera" mode="fixed"/>
+    </scene>
+  </mujoco_inputs>
+</robot>"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".urdf", delete=False) as f:
+            f.write(urdf_with_scene)
+            urdf_path = f.name
+
+        try:
+            result = parse_scene_xml(urdf_path)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.tagName, "scene")
+            self.assertEqual(get_child_elements(result), ["light", "camera"])
+            self.assertEqual(result.getElementsByTagName("light")[0].getAttribute("name"), "first_light")
+            self.assertEqual(result.getElementsByTagName("camera")[0].getAttribute("name"), "scene_camera")
         finally:
             os.unlink(urdf_path)
 

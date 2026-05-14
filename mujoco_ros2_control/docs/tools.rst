@@ -155,10 +155,10 @@ Top-level container
 Use a ``<mujoco_inputs>`` element inside your xacro/URDF. The converter looks for this element
 and copies or processes its children into the MJCF.
 
-The current converter contract accepts at most one top-level ``mujoco_inputs`` block per input
-file. Multiple sibling ``mujoco_inputs`` blocks are treated as invalid instead of being merged or
-selected by order. Future support for composing multiple blocks is deferred until the precedence and
-merge rules are defined explicitly.
+URDF and xacro inputs may contain multiple top-level ``mujoco_inputs`` sibling blocks. The converter
+normalizes those blocks in document order before processing them. A standalone ``mujoco_inputs`` XML
+file is still treated as one container. Within each ``mujoco_inputs`` block, keep at most one
+``raw_inputs``, one ``processed_inputs``, and one ``scene`` child.
 
 Main sub-elements
 ^^^^^^^^^^^^^^^^^
@@ -169,6 +169,17 @@ Main sub-elements
    ``actuator``, ``tendon``, ``equality``, simple ``sensor`` definitions, etc.).
    See ``test_robot.urdf``.
 
+   When multiple ``mujoco_inputs`` blocks provide ``raw_inputs``, only documented shallow merges are
+   supported. Appendable sections such as ``actuator``, ``sensor``, ``tendon``, ``equality``, and
+   ``contact`` are merged by appending their child elements in document order. Duplicate child keys
+   such as repeated named actuator or sensor entries are rejected instead of overwritten.
+
+   Singleton or global policy sections such as ``option`` must be defined in one effective location.
+   Ambiguous sections such as ``default`` and repeated unknown raw sections are not deep-merged; if
+   they differ, the converter rejects them before MJCF generation. Consolidate shared global settings
+   into one block, move scene-level content to ``scene``, or prefer ``processed_inputs`` when the
+   converter has a dedicated directive.
+
    Can also exclude contacts between bodies using the
    `contact/exclude tag <https://mujoco.readthedocs.io/en/stable/XMLreference.html#contact-exclude>`_.
 
@@ -178,6 +189,8 @@ Main sub-elements
    cameras, lidar rangefinders, mesh decomposition hints, or targeted modifications).
    The current converter recognizes only the documented tags below. Unsupported tags and repeated
    entries that reuse the same current lookup key are rejected before MJCF generation.
+   When multiple ``mujoco_inputs`` blocks provide ``processed_inputs``, their child directives are
+   appended in document order and then validated with the same category-specific keys.
    Common processed tags (supported by the demo converter):
 
    - ``decompose_mesh`` (attributes: ``mesh_name``, ``threshold``) — requests mesh decomposition
@@ -207,6 +220,9 @@ Main sub-elements
    the ``--scene`` argument to generate the model including the scene configuration.
    Keep scene-level content in this block; it is separate from ``raw_inputs`` and ``processed_inputs``
    and is copied into the generated scene XML or merged into the final MJCF scene.
+   When multiple ``mujoco_inputs`` blocks provide ``scene`` content, the converter appends their
+   scene children in document order. Global singleton sections such as ``option`` are validated
+   across the effective ``scene`` and ``raw_inputs`` content, so define them in one location.
 
    Gravity can also be changed in the MuJoCo ``scene``. For example:
 
@@ -251,6 +267,9 @@ Practical tips and conventions
 - Keep ``raw_inputs`` minimal and prefer ``processed_inputs`` for things that need conversion or
   generation (meshes, cameras, rangefinders) — processed inputs document intent and are easier to
   maintain than dropping raw MJCF fragments into the URDF.
+- If raw-input composition fails on duplicate ``option``, repeated ``default``, or an unknown raw
+  section, consolidate that MJCF fragment into a shared block. Use ``scene`` for scene/world setup
+  and ``processed_inputs`` for converter-aware behavior where possible.
 - The current conversion path is visual-authoritative for meshes. The script removes URDF
   ``collision`` geometry before mesh extraction, then derives MJCF mesh handling from the visual
   geometry plus any ``processed_inputs`` directives such as ``decompose_mesh``.

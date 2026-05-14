@@ -36,6 +36,10 @@ from xml.dom import minidom
 DECOMPOSED_PATH_NAME = "decomposed"
 COMPOSED_PATH_NAME = "full"
 
+APPENDABLE_RAW_SECTIONS = ("actuator", "sensor", "tendon", "equality", "contact")
+GLOBAL_SINGLETON_SECTIONS = ("option",)
+AMBIGUOUS_RAW_SECTIONS = ("default",)
+
 
 def add_mujoco_info(raw_xml, output_filepath, publish_topic, fuse=True):
     dom = minidom.parseString(raw_xml)
@@ -663,13 +667,132 @@ def get_processed_mujoco_inputs(processed_inputs_element):
 
     return decompose_dict, cameras_dict, modify_element_dict, lidar_dict
 
+def get_child_element_nodes(node):
+    return [child for child in node.childNodes if child.nodeType == child.ELEMENT_NODE]
+
+
+def get_element_attributes(node):
+    return tuple(sorted((attr.name, attr.value) for attr in node.attributes.values()))
+
+
+def get_element_signature(node):
+    children = []
+    for child in node.childNodes:
+        if child.nodeType == child.ELEMENT_NODE:
+            children.append(get_element_signature(child))
+        elif child.nodeType in (child.TEXT_NODE, child.CDATA_SECTION_NODE) and child.data.strip():
+            children.append(("#text", child.data.strip()))
+
+    return node.tagName, get_element_attributes(node), tuple(children)
+
+
+def get_appendable_raw_child_key(section_name, child):
+    if child.hasAttribute("name"):
+        return child.tagName, "name", child.getAttribute("name")
+    if section_name == "contact" and child.tagName == "exclude":
+        body1 = child.getAttribute("body1")
+        body2 = child.getAttribute("body2")
+        if body1 and body2:
+            return child.tagName, "body_pair", tuple(sorted((body1, body2)))
+    return None
+
+
+def append_raw_section_children(doc, target_section, source_section, seen_child_keys):
+    section_name = target_section.tagName
+    for child in get_child_element_nodes(source_section):
+        key = get_appendable_raw_child_key(section_name, child)
+        if key is not None:
+            if key in seen_child_keys:
+                raise ValueError(
+                    f"Conflicting raw_inputs '{section_name}' child with duplicate key '{key[1]}={key[2]}' "
+                    "cannot be merged safely."
+                )
+            seen_child_keys.add(key)
+        target_section.appendChild(doc.importNode(child, True))
+
+
+def compose_raw_inputs(doc, raw_inputs_nodes):
+    if not raw_inputs_nodes:
+        return None
+
+    effective_raw_inputs = doc.createElement("raw_inputs")
+    appendable_sections = {}
+    appendable_section_child_keys = {}
+    copied_sections = {}
+
+    for raw_inputs_node in raw_inputs_nodes:
+        for section in get_child_element_nodes(raw_inputs_node):
+            section_name = section.tagName
+            if section_name in APPENDABLE_RAW_SECTIONS:
+                if section_name not in appendable_sections:
+                    target_section = doc.importNode(section.cloneNode(False), True)
+                    effective_raw_inputs.appendChild(target_section)
+                    appendable_sections[section_name] = target_section
+                    appendable_section_child_keys[section_name] = set()
+                else:
+                    target_section = appendable_sections[section_name]
+                    if get_element_attributes(target_section) != get_element_attributes(section):
+                        raise ValueError(
+                            f"Repeated raw_inputs '{section_name}' sections with different attributes "
+                            "cannot be merged safely."
+                        )
+                append_raw_section_children(
+                    doc,
+                    appendable_sections[section_name],
+                    section,
+                    appendable_section_child_keys[section_name],
+                )
+            elif section_name in GLOBAL_SINGLETON_SECTIONS:
+                signature = get_element_signature(section)
+                if section_name in copied_sections:
+                    if copied_sections[section_name] != signature:
+                        raise ValueError(
+                            f"Conflicting singleton raw section '{section_name}' is defined more than once; "
+                            "keep the global setting in one effective location."
+                        )
+                else:
+                    copied_sections[section_name] = signature
+                    effective_raw_inputs.appendChild(doc.importNode(section, True))
+            else:
+                signature = get_element_signature(section)
+                if section_name in copied_sections:
+                    if copied_sections[section_name] != signature:
+                        section_kind = "ambiguous" if section_name in AMBIGUOUS_RAW_SECTIONS else "unknown"
+                        raise ValueError(
+                            f"Repeated {section_kind} raw section '{section_name}' cannot be merged safely; "
+                            "consolidate it into one raw_inputs block."
+                        )
+                else:
+                    copied_sections[section_name] = signature
+                    effective_raw_inputs.appendChild(doc.importNode(section, True))
+
+    return effective_raw_inputs
+
+
+def validate_global_singleton_sections(raw_inputs, scene_inputs):
+    for section_name in GLOBAL_SINGLETON_SECTIONS:
+        locations = []
+        if scene_inputs:
+            locations.extend(
+                ("scene", child) for child in get_child_element_nodes(scene_inputs) if child.tagName == section_name
+            )
+        if raw_inputs:
+            locations.extend(
+                ("raw_inputs", child) for child in get_child_element_nodes(raw_inputs) if child.tagName == section_name
+            )
+        if len(locations) > 1:
+            raise ValueError(
+                f"Global singleton section '{section_name}' is defined in more than one effective location; "
+                "keep the global setting in one scene or raw_inputs block."
+            )
+
+
 def parse_mujoco_inputs_children(mujoco_inputs_node):
     raw_inputs = None
     processed_inputs = None
+    scene_inputs = None
 
-    for child in mujoco_inputs_node.childNodes:
-        if child.nodeType != child.ELEMENT_NODE:
-            continue
+    for child in get_child_element_nodes(mujoco_inputs_node):
         if child.tagName == "raw_inputs":
             if raw_inputs is not None:
                 raise ValueError(
@@ -684,8 +807,84 @@ def parse_mujoco_inputs_children(mujoco_inputs_node):
                     "keep a single 'processed_inputs' block."
                 )
             processed_inputs = child
+        elif child.tagName == "scene":
+            if scene_inputs is not None:
+                raise ValueError(
+                    "Duplicate 'scene' blocks are not allowed inside 'mujoco_inputs'; "
+                    "keep a single 'scene' block."
+                )
+            scene_inputs = child
 
-    return raw_inputs, processed_inputs
+    return raw_inputs, processed_inputs, scene_inputs
+
+
+def collect_mujoco_inputs_nodes(root):
+    if root.tagName == "mujoco_inputs":
+        return [root]
+    if root.tagName == "robot":
+        return [child for child in get_child_element_nodes(root) if child.tagName == "mujoco_inputs"]
+    return None
+
+
+def normalize_mujoco_inputs(root):
+    mujoco_inputs_nodes = collect_mujoco_inputs_nodes(root)
+    if mujoco_inputs_nodes is None:
+        raise ValueError(
+            f"Root tag in file must be either 'mujoco_inputs' (standalone XML) or 'robot' (URDF), not '{root.tagName}'"
+        )
+    if not mujoco_inputs_nodes:
+        return None
+
+    doc = minidom.Document()
+    effective_inputs = doc.createElement("mujoco_inputs")
+    doc.appendChild(effective_inputs)
+
+    raw_inputs_nodes = []
+    processed_inputs = None
+    scene_inputs = None
+
+    for mujoco_inputs_node in mujoco_inputs_nodes:
+        raw_inputs_node, processed_inputs_node, scene_inputs_node = parse_mujoco_inputs_children(mujoco_inputs_node)
+
+        if raw_inputs_node is not None:
+            raw_inputs_nodes.append(raw_inputs_node)
+
+        if processed_inputs_node is not None:
+            if processed_inputs is None:
+                processed_inputs = doc.createElement("processed_inputs")
+            for child in get_child_element_nodes(processed_inputs_node):
+                processed_inputs.appendChild(doc.importNode(child, True))
+
+        if scene_inputs_node is not None:
+            if scene_inputs is None:
+                scene_inputs = doc.createElement("scene")
+            for child in get_child_element_nodes(scene_inputs_node):
+                scene_inputs.appendChild(doc.importNode(child, True))
+
+    raw_inputs = compose_raw_inputs(doc, raw_inputs_nodes)
+    validate_global_singleton_sections(raw_inputs, scene_inputs)
+
+    for child in (raw_inputs, processed_inputs, scene_inputs):
+        if child is not None:
+            effective_inputs.appendChild(child)
+
+    return effective_inputs
+
+
+def find_effective_child(effective_inputs, tag_name):
+    if effective_inputs is None:
+        return None
+    for child in get_child_element_nodes(effective_inputs):
+        if child.tagName == tag_name:
+            return child
+    return None
+
+
+def parse_mujoco_input_root(filename):
+    dom = minidom.parse(filename)
+    root = dom.documentElement
+    return root
+
 
 def parse_inputs_xml(filename=None):
     """
@@ -738,36 +937,12 @@ def parse_inputs_xml(filename=None):
 
     print(f"Parsing MuJoCo elements from: {filename}")
 
-    dom = minidom.parse(filename)
-    root = dom.documentElement
-
-    if root.tagName == "mujoco_inputs":
-        # The file itself is a standalone xml
-        raw_inputs, processed_inputs = parse_mujoco_inputs_children(root)
-
-    elif root.tagName == "robot":
-        # The file is a URDF
-        mujoco_inputs_nodes = [
-            child for child in root.childNodes if child.nodeType == child.ELEMENT_NODE and child.tagName == "mujoco_inputs"
-        ]
-
-        if len(mujoco_inputs_nodes) > 1:
-            raise ValueError(
-                "Multiple top-level 'mujoco_inputs' blocks are not allowed in the current converter contract; "
-                "keep a single top-level 'mujoco_inputs' block."
-            )
-
-        if not mujoco_inputs_nodes:
-            # URDF without mujoco_inputs is allowed
-            return None, None
-
-        raw_inputs, processed_inputs = parse_mujoco_inputs_children(mujoco_inputs_nodes[0])
-    else:
-        raise ValueError(
-            f"Root tag in file must be either 'mujoco_inputs' (standalone XML) or 'robot' (URDF), not '{root.tagName}'"
-        )
-
-    return raw_inputs, processed_inputs
+    root = parse_mujoco_input_root(filename)
+    effective_inputs = normalize_mujoco_inputs(root)
+    return (
+        find_effective_child(effective_inputs, "raw_inputs"),
+        find_effective_child(effective_inputs, "processed_inputs"),
+    )
 
 
 def parse_scene_xml(filename=None):
@@ -781,42 +956,20 @@ def parse_scene_xml(filename=None):
 
     print(f"Parsing MuJoCo scene from: {filename}")
 
-    dom = minidom.parse(filename)
-    root = dom.documentElement
-
-    scene_inputs = None
+    root = parse_mujoco_input_root(filename)
 
     if root.tagName == "mujoco":
         # The file itself is a standalone xml
-        scene_inputs = root
-        return scene_inputs
+        return root
 
-    elif root.tagName == "robot":
-        # The file is a URDF
-        mujoco_inputs_node = None
-
-        # find <mujoco_inputs>
-        for child in root.childNodes:
-            if child.nodeType == child.ELEMENT_NODE and child.tagName == "mujoco_inputs":
-                mujoco_inputs_node = child
-                break
-
-        if mujoco_inputs_node is None:
-            # URDF without mujoco_inputs is allowed
-            return None
-
-        # parse children of <mujoco_inputs>
-        for child in mujoco_inputs_node.childNodes:
-            if child.nodeType != child.ELEMENT_NODE:
-                continue
-            if child.tagName == "scene":
-                scene_inputs = child
-    else:
+    if root.tagName not in ("mujoco_inputs", "robot"):
         raise ValueError(
-            f"Root tag in file must be either 'mujoco_inputs' (standalone XML) or 'robot' (URDF), not '{root.tagName}'"
+            f"Root tag in file must be 'mujoco' (standalone scene), 'mujoco_inputs' (standalone XML), "
+            f"or 'robot' (URDF), not '{root.tagName}'"
         )
 
-    return scene_inputs
+    effective_inputs = normalize_mujoco_inputs(root)
+    return find_effective_child(effective_inputs, "scene")
 
 
 def add_free_joint(dom, urdf, joint_name="floating_base_joint"):
